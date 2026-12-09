@@ -2,6 +2,8 @@
 import json
 import os
 import sys
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from urllib.parse import quote, urlparse
@@ -87,6 +89,43 @@ def verify_domain(creds, search_session):
     call(search_session, "PUT", BASE)
     print("SEARCH CONSOLE PROPERTY REGISTERED", flush=True)
 
+def needs_sitemap_submit(previous, count):
+    if previous is None:
+        return True
+    # Do not resubmit while Google has not fetched the last submission.
+    if previous.get("isPending") or not previous.get("lastDownloaded"):
+        return False
+    if (previous.get("lastSubmitted") or "") > previous["lastDownloaded"]:
+        return False
+    reported = [int(x["submitted"]) for x in previous.get("contents", [])
+                if x.get("type") == "web" and x.get("submitted") is not None]
+    return bool(reported) and sum(reported) != count
+
+def report_search(session):
+    # Search Console dates use Pacific time; final data can lag by days.
+    end = datetime.now(ZoneInfo("America/Los_Angeles")).date() - timedelta(days=3)
+    start = end - timedelta(days=27)
+    filters = [{"dimension": "page", "operator": "contains",
+                "expression": "https://queue.monsterport.com/"}]
+    base = {"startDate": start.isoformat(), "endDate": end.isoformat(),
+            "type": "web", "dataState": "final", "rowLimit": 100}
+    for label, extra in [
+        ("ALL_QUEUE_SEARCH", []),
+        ("BRAND_SEARCH", [{"dimension": "query", "operator": "contains",
+                           "expression": "排隊怪獸"}]),
+        ("SERVICE_SEARCH", [{"dimension": "query", "operator": "includingRegex",
+                             "expression": "(排隊|叫號|候位|取號|預約).*(系統|軟體)|(系統|軟體).*(排隊|叫號|候位|取號|預約)"}]),
+    ]:
+        body = {**base, "dimensionFilterGroups": [{"filters": filters + extra}]}
+        if extra:
+            body["dimensions"] = ["query"]
+        result = call(session, "POST", BASE + "/searchAnalytics/query", json=body)
+        rows = result.get("rows", [])
+        print("SEARCH PERFORMANCE: " + json.dumps({
+            "label": label, "start": base["startDate"], "end": base["endDate"],
+            "rows": rows, "note": "No rows means no reportable data; not proof of no rankings."
+        }, ensure_ascii=False), flush=True)
+
 def main():
     raw = os.environ.pop("GOOGLE_SEARCH_CONSOLE_JSON", "")
     if not raw:
@@ -112,23 +151,28 @@ def main():
         raise RuntimeError("Search Console Full or Owner permission required")
     existing = {s.get("path"): s for s in call(session, "GET", BASE + "/sitemaps").get("sitemap", [])}
     # Verify every public sitemap first. Never submit a broken sitemap.
-    all_urls = []
-    for sitemap in SITEMAPS:
-        all_urls.extend(check_site(sitemap))
-    for sitemap in SITEMAPS:
+    sitemap_urls = {sitemap: check_site(sitemap) for sitemap in SITEMAPS}
+    all_urls = [url for urls in sitemap_urls.values() for url in urls]
+    for sitemap, urls in sitemap_urls.items():
         endpoint = BASE + "/sitemaps/" + quote(sitemap, safe="")
-        if sitemap not in existing:
+        previous = existing.get(sitemap)
+        if needs_sitemap_submit(previous, len(urls)):
             call(session, "PUT", endpoint)
-            print(f"SUBMITTED: {sitemap}", flush=True)
+            print(f"{'UPDATED AND RESUBMITTED' if previous else 'SUBMITTED'}: {sitemap}; URLs={len(urls)}", flush=True)
         else:
-            print(f"ALREADY SUBMITTED: {sitemap}", flush=True)
+            print(f"ALREADY SUBMITTED: {sitemap}; URLs={len(urls)}", flush=True)
         status = call(session, "GET", endpoint)
         print("SITEMAP STATUS: " + json.dumps({k:status.get(k) for k in ("path","lastSubmitted","lastDownloaded","isPending","errors","warnings","contents")}, ensure_ascii=False), flush=True)
+    counts = {"indexed": 0, "other": 0}
     for url in dict.fromkeys(all_urls):
         result = call(session, "POST", "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect",
             json={"inspectionUrl":url,"siteUrl":SITE,"languageCode":"zh-TW"})
         index = result.get("inspectionResult", {}).get("indexStatusResult", {})
+        if url.startswith("https://queue.monsterport.com/"):
+            counts["indexed" if index.get("verdict") == "PASS" else "other"] += 1
         print("INDEX STATUS: " + json.dumps({"url":url, **{k:index.get(k) for k in ("verdict","coverageState","lastCrawlTime","googleCanonical","userCanonical","robotsTxtState","indexingState")}}, ensure_ascii=False), flush=True)
+    print("QUEUE INDEX SUMMARY: " + json.dumps(counts), flush=True)
+    report_search(session)
     print("SUCCESS: native Google Search Console submission and verification completed.", flush=True)
     print("Index inspection is read-only; submission is not a guarantee of indexing.", flush=True)
 

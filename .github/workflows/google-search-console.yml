@@ -1,6 +1,8 @@
 name: Google Search Console | Sitemap and index verification
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '30 2 * * *'
   push:
     branches: [main]
     paths:
@@ -14,7 +16,7 @@ concurrency:
 jobs:
   submit-and-verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - name: Install Google OAuth library
