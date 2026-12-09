@@ -10,7 +10,8 @@ from google.oauth2 import service_account
 from google.auth.transport.requests import AuthorizedSession
 
 SITE = "sc-domain:monsterport.com"
-BASE = "https://www.googleapis.com/webmasters/v3/sites/" + quote(SITE, safe="")
+SITES = "https://searchconsole.googleapis.com/webmasters/v3/sites"
+BASE = SITES + "/" + quote(SITE, safe="")
 SITEMAPS = [
     "https://monsterport.com/sitemap.xml",
     "https://queue.monsterport.com/sitemap.xml",
@@ -66,7 +67,7 @@ def call(session, method, url, **kwargs):
             status = r.json().get("error", {}).get("status", "")
         except (ValueError, AttributeError):
             status = ""
-        raise RuntimeError(f"Google API {method}: HTTP {r.status_code} {status}")
+        raise RuntimeError(f"Google API {method} {urlparse(url).netloc}{urlparse(url).path}: HTTP {r.status_code} {status}")
     return r.json() if r.content.strip() else {}
 
 def main():
@@ -80,7 +81,11 @@ def main():
         info, scopes=["https://www.googleapis.com/auth/webmasters"])
     session = AuthorizedSession(creds)
     del raw, info
-    site = call(session, "GET", BASE)
+    sites = call(session, "GET", SITES).get("siteEntry", [])
+    print("Visible MonsterPort properties: " + json.dumps([{"siteUrl": x.get("siteUrl"), "permissionLevel": x.get("permissionLevel")} for x in sites if "monsterport.com" in x.get("siteUrl", "")], ensure_ascii=False), flush=True)
+    site = next((x for x in sites if x.get("siteUrl") == SITE), None)
+    if site is None:
+        raise RuntimeError("Service account cannot see sc-domain:monsterport.com in Google Search Console")
     print(f"PROPERTY: {site.get('siteUrl')} permission={site.get('permissionLevel')}", flush=True)
     if site.get("permissionLevel") not in ("siteFullUser", "siteOwner"):
         raise RuntimeError("Search Console Full or Owner permission required")
