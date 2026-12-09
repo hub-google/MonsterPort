@@ -1,0 +1,115 @@
+"""Submit and verify MonsterPort sitemaps using the native Google API only."""
+import json
+import os
+import sys
+import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
+from urllib.parse import quote, urlparse
+import requests
+from google.oauth2 import service_account
+from google.auth.transport.requests import AuthorizedSession
+
+SITE = "sc-domain:monsterport.com"
+BASE = "https://www.googleapis.com/webmasters/v3/sites/" + quote(SITE, safe="")
+SITEMAPS = [
+    "https://monsterport.com/sitemap.xml",
+    "https://queue.monsterport.com/sitemap.xml",
+]
+EXPECTED_ACCOUNT = "monsterport-seo@strange-analog-219407.iam.gserviceaccount.com"
+NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+
+class Page(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.canonical = []
+        self.robots = []
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "link" and "canonical" in (attrs.get("rel") or "").lower().split():
+            self.canonical.append(attrs.get("href"))
+        if tag == "meta" and (attrs.get("name") or "").lower() in ("robots", "googlebot"):
+            self.robots.append(attrs.get("content") or "")
+
+def public_get(url):
+    r = requests.get(url, timeout=30, headers={"User-Agent": "MonsterPort-Sitemap-Verification/1.0"})
+    if r.status_code != 200:
+        raise RuntimeError(f"Public URL failed: {url} HTTP {r.status_code}")
+    return r
+
+def check_site(sitemap):
+    root = "https://" + urlparse(sitemap).netloc + "/"
+    robots = public_get(root + "robots.txt").text
+    if sitemap not in robots:
+        raise RuntimeError(f"Sitemap missing from robots.txt: {sitemap}")
+    r = public_get(sitemap)
+    document = ET.fromstring(r.content)
+    locs = [e.text for e in document.findall(NS + "url/" + NS + "loc")]
+    if document.tag != NS + "urlset" or root not in locs:
+        raise RuntimeError(f"Invalid sitemap or missing homepage: {sitemap}")
+    if any(not u or urlparse(u).netloc != urlparse(root).netloc for u in locs):
+        raise RuntimeError(f"Unexpected sitemap host: {sitemap}")
+    p = public_get(root)
+    html = Page()
+    html.feed(p.text)
+    if html.canonical != [root]:
+        raise RuntimeError(f"Homepage canonical mismatch: {root}")
+    if "noindex" in (",".join(html.robots) + "," + p.headers.get("X-Robots-Tag", "")).lower():
+        raise RuntimeError(f"Homepage is noindex: {root}")
+    print(f"PUBLIC CHECK OK: {root}; sitemap URLs={len(locs)}; canonical={root}", flush=True)
+    return locs
+
+def call(session, method, url, **kwargs):
+    r = session.request(method, url, timeout=45, **kwargs)
+    if not r.ok:
+        # Avoid logging response bodies, credentials or bearer tokens.
+        try:
+            status = r.json().get("error", {}).get("status", "")
+        except (ValueError, AttributeError):
+            status = ""
+        raise RuntimeError(f"Google API {method}: HTTP {r.status_code} {status}")
+    return r.json() if r.content.strip() else {}
+
+def main():
+    raw = os.environ.pop("GOOGLE_SEARCH_CONSOLE_JSON", "")
+    if not raw:
+        raise RuntimeError("Missing repository secret GOOGLE_SEARCH_CONSOLE_JSON")
+    info = json.loads(raw)
+    if info.get("type") != "service_account" or info.get("client_email") != EXPECTED_ACCOUNT:
+        raise RuntimeError("Unexpected Google service account")
+    creds = service_account.Credentials.from_service_account_info(
+        info, scopes=["https://www.googleapis.com/auth/webmasters"])
+    session = AuthorizedSession(creds)
+    del raw, info
+    site = call(session, "GET", BASE)
+    print(f"PROPERTY: {site.get('siteUrl')} permission={site.get('permissionLevel')}", flush=True)
+    if site.get("permissionLevel") not in ("siteFullUser", "siteOwner"):
+        raise RuntimeError("Search Console Full or Owner permission required")
+    existing = {s.get("path"): s for s in call(session, "GET", BASE + "/sitemaps").get("sitemap", [])}
+    # Verify every public sitemap first. Never submit a broken sitemap.
+    all_urls = []
+    for sitemap in SITEMAPS:
+        all_urls.extend(check_site(sitemap))
+    for sitemap in SITEMAPS:
+        endpoint = BASE + "/sitemaps/" + quote(sitemap, safe="")
+        if sitemap not in existing:
+            call(session, "PUT", endpoint)
+            print(f"SUBMITTED: {sitemap}", flush=True)
+        else:
+            print(f"ALREADY SUBMITTED: {sitemap}", flush=True)
+        status = call(session, "GET", endpoint)
+        print("SITEMAP STATUS: " + json.dumps({k:status.get(k) for k in ("path","lastSubmitted","lastDownloaded","isPending","errors","warnings","contents")}, ensure_ascii=False), flush=True)
+    for url in dict.fromkeys(all_urls):
+        result = call(session, "POST", "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect",
+            json={"inspectionUrl":url,"siteUrl":SITE,"languageCode":"zh-TW"})
+        index = result.get("inspectionResult", {}).get("indexStatusResult", {})
+        print("INDEX STATUS: " + json.dumps({"url":url, **{k:index.get(k) for k in ("verdict","coverageState","lastCrawlTime","googleCanonical","userCanonical","robotsTxtState","indexingState")}}, ensure_ascii=False), flush=True)
+    print("SUCCESS: native Google Search Console submission and verification completed.", flush=True)
+    print("Index inspection is read-only; submission is not a guarantee of indexing.", flush=True)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        # For unexpected errors print only the class, not credential-bearing data.
+        print("FAILED: " + (str(e) if type(e) is RuntimeError else type(e).__name__), file=sys.stderr)
+        sys.exit(1)
