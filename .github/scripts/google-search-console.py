@@ -70,6 +70,23 @@ def call(session, method, url, **kwargs):
         raise RuntimeError(f"Google API {method} {urlparse(url).netloc}{urlparse(url).path}: HTTP {r.status_code} {status}")
     return r.json() if r.content.strip() else {}
 
+def verify_domain(creds, search_session):
+    verifier = AuthorizedSession(creds.with_scopes(["https://www.googleapis.com/auth/siteverification"]))
+    endpoint = "https://www.googleapis.com/siteVerification/v1"
+    site = {"type": "INET_DOMAIN", "identifier": "monsterport.com"}
+    token = call(verifier, "POST", endpoint + "/token",
+        json={"site": site, "verificationMethod": "DNS_TXT"}).get("token", "")
+    if not token.startswith("google-site-verification="):
+        raise RuntimeError("Unexpected DNS verification token format")
+    # This value is a public DNS TXT record, NOT the OAuth token or service account key.
+    print("DNS VERIFICATION TXT: " + token, flush=True)
+    resource = call(verifier, "POST", endpoint + "/webResource",
+        params={"verificationMethod": "DNS_TXT"}, json={"site": site})
+    print("DOMAIN VERIFIED: " + str(resource.get("site", {}).get("identifier")), flush=True)
+    # Ensure the verified property is registered for this account.
+    call(search_session, "PUT", BASE)
+    print("SEARCH CONSOLE PROPERTY REGISTERED", flush=True)
+
 def main():
     raw = os.environ.pop("GOOGLE_SEARCH_CONSOLE_JSON", "")
     if not raw:
@@ -85,7 +102,11 @@ def main():
     print("Visible MonsterPort properties: " + json.dumps([{"siteUrl": x.get("siteUrl"), "permissionLevel": x.get("permissionLevel")} for x in sites if "monsterport.com" in x.get("siteUrl", "")], ensure_ascii=False), flush=True)
     site = next((x for x in sites if x.get("siteUrl") == SITE), None)
     if site is None:
-        raise RuntimeError("Service account cannot see sc-domain:monsterport.com in Google Search Console")
+        verify_domain(creds, session)
+        sites = call(session, "GET", SITES).get("siteEntry", [])
+        site = next((x for x in sites if x.get("siteUrl") == SITE), None)
+        if site is None:
+            raise RuntimeError("Verified domain not yet visible in Search Console")
     print(f"PROPERTY: {site.get('siteUrl')} permission={site.get('permissionLevel')}", flush=True)
     if site.get("permissionLevel") not in ("siteFullUser", "siteOwner"):
         raise RuntimeError("Search Console Full or Owner permission required")
