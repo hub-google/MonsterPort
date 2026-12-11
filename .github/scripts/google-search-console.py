@@ -139,6 +139,13 @@ def main():
     del raw, info
     sites = call(session, "GET", SITES).get("siteEntry", [])
     print("Visible MonsterPort properties: " + json.dumps([{"siteUrl": x.get("siteUrl"), "permissionLevel": x.get("permissionLevel")} for x in sites if "monsterport.com" in x.get("siteUrl", "")], ensure_ascii=False), flush=True)
+    # Account rename audit: custom MonsterPort domain is unchanged.
+    old_host = "hub-" + "google.github.io"
+    new_host = "lab-google.github.io"
+    print("GITHUB PAGES PROPERTY COUNTS: " + json.dumps({
+        "old_host": sum(old_host in x.get("siteUrl", "") for x in sites),
+        "new_host": sum(new_host in x.get("siteUrl", "") for x in sites)
+    }), flush=True)
     site = next((x for x in sites if x.get("siteUrl") == SITE), None)
     if site is None:
         verify_domain(creds, session)
